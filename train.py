@@ -13,7 +13,7 @@ import random
 import os
 import torch
 from random import randint
-from utils.loss_utils import l1_loss, ssim, lpips_loss, TV_loss
+from utils.loss_utils import l1_loss, ssim, lpips_loss, TV_loss, anisotropy_loss
 from gaussian_renderer import render, network_gui
 import sys
 from scene import Scene, GaussianModel
@@ -77,9 +77,9 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
     # reshuffled or popped after this point, so a fixed index stays valid for the whole run.
     coarse_ref_idx = next(i for i, cam in enumerate(viewpoint_stack) if cam.uid == opt.coarse_reference_frame)
 
-    print("opacity_threshold_coarse:", opt.opacity_threshold_coarse)
-    print("opacity_threshold_fine_init:", opt.opacity_threshold_fine_init)
-    print("opacity_threshold_fine_after:", opt.opacity_threshold_fine_after)
+    tqdm.write(f"opacity_threshold_coarse: {opt.opacity_threshold_coarse}")
+    tqdm.write(f"opacity_threshold_fine_init: {opt.opacity_threshold_fine_init}")
+    tqdm.write(f"opacity_threshold_fine_after: {opt.opacity_threshold_fine_after}")
     
     for iteration in range(first_iter, final_iter+1):        
         if network_gui.conn == None:
@@ -121,6 +121,7 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
         radii_list = []
         visibility_filter_list = []
         viewspace_point_tensor_list = []
+        scales_list = []
 
         for viewpoint_cam in viewpoint_cams:
             render_pkg = render(viewpoint_cam, gaussians, pipe, background, stage=stage)
@@ -129,7 +130,7 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
             gt_image = viewpoint_cam.original_image.cuda().float()
             gt_depth = viewpoint_cam.original_depth.cuda().float()
             mask = viewpoint_cam.mask.cuda()
-            
+
             images.append(image.unsqueeze(0))
             depths.append(depth.unsqueeze(0))
             gt_images.append(gt_image.unsqueeze(0))
@@ -138,6 +139,7 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
             radii_list.append(radii.unsqueeze(0))
             visibility_filter_list.append(visibility_filter.unsqueeze(0))
             viewspace_point_tensor_list.append(viewspace_point_tensor)
+            scales_list.append(render_pkg["scales"])
             
         radii = torch.cat(radii_list,0).max(dim=0).values
         visibility_filter = torch.cat(visibility_filter_list).any(dim=0)
@@ -187,20 +189,20 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
 
         if (torch.isnan(tv_loss) or torch.isinf(tv_loss)) and not globals().get("_tv_nan_dumped"):
             globals()["_tv_nan_dumped"] = True
-            print(f"\n[ITER {iteration}] TV-NAN DIAGNOSTIC (one-time dump):")
-            print(f"  img_tvloss={img_tvloss.item()}, depth_tvloss={depth_tvloss.item()}")
-            print(f"  _d_max={_d_max.item()}, rendered_depths: isnan={torch.isnan(rendered_depths).any().item()}, "
+            tqdm.write(f"\n[ITER {iteration}] TV-NAN DIAGNOSTIC (one-time dump):")
+            tqdm.write(f"  img_tvloss={img_tvloss.item()}, depth_tvloss={depth_tvloss.item()}")
+            tqdm.write(f"  _d_max={_d_max.item()}, rendered_depths: isnan={torch.isnan(rendered_depths).any().item()}, "
                   f"isinf={torch.isinf(rendered_depths).any().item()}, min={rendered_depths.min().item():.4g}, max={rendered_depths.max().item():.4g}")
             mask_bool = masks.bool() if masks.dtype != torch.bool else masks
             unmasked_d = rendered_depths[~mask_bool] if mask_bool.shape == rendered_depths.shape else None
             if unmasked_d is not None and unmasked_d.numel() > 0:
-                print(f"  rendered_depths WITHIN masked-out region: isnan={torch.isnan(unmasked_d).any().item()}, "
+                tqdm.write(f"  rendered_depths WITHIN masked-out region: isnan={torch.isnan(unmasked_d).any().item()}, "
                       f"isinf={torch.isinf(unmasked_d).any().item()}, min={unmasked_d.min().item():.4g}, max={unmasked_d.max().item():.4g}")
             masked_in_d = rendered_depths[mask_bool] if mask_bool.shape == rendered_depths.shape else None
             if masked_in_d is not None and masked_in_d.numel() > 0:
-                print(f"  rendered_depths WITHIN masked-in region: isnan={torch.isnan(masked_in_d).any().item()}, "
+                tqdm.write(f"  rendered_depths WITHIN masked-in region: isnan={torch.isnan(masked_in_d).any().item()}, "
                       f"isinf={torch.isinf(masked_in_d).any().item()}, min={masked_in_d.min().item():.4g}, max={masked_in_d.max().item():.4g}")
-            print(f"  rendered_images: isnan={torch.isnan(rendered_images).any().item()}, isinf={torch.isinf(rendered_images).any().item()}")
+            tqdm.write(f"  rendered_images: isnan={torch.isnan(rendered_images).any().item()}, isinf={torch.isinf(rendered_images).any().item()}")
         
         loss = Ll1 + depth_loss + tv_loss + 0.05
 
@@ -215,12 +217,16 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
         if opt.lambda_lpips !=0:
             lpipsloss = lpips_loss(rendered_images,gt_images,lpips_model,masks)
             loss += opt.lambda_lpips * lpipsloss
+        if opt.lambda_anisotropic != 0:
+            aniso_loss = anisotropy_loss(torch.cat(scales_list, dim=0),
+                                         ratio_threshold=opt.anisotropic_ratio_threshold)
+            loss += opt.lambda_anisotropic * aniso_loss
         
         if gaussians.get_xyz.shape[0] == 0:
-            print(f"Warning: Step {iteration} has 0 active Gaussians. Skipping backward pass to prevent CUDA overflow.")
+            tqdm.write(f"Warning: Step {iteration} has 0 active Gaussians. Skipping backward pass to prevent CUDA overflow.")
             gaussians.optimizer.zero_grad(set_to_none=True)
         elif torch.isnan(loss) or torch.isinf(loss) or loss.item() > 1e6:
-            print(f"[ITER {iteration}] Bad loss ({loss.item():.2e})! "
+            tqdm.write(f"[ITER {iteration}] Bad loss ({loss.item():.2e})! "
                     f"Ll1={Ll1.item():.2e}, depth={depth_loss.item():.2e}, "
                     f"tv={tv_loss.item():.2e}, smooth={depth_smooth_loss.item():.2e}. Skipping.")
             gaussians.optimizer.zero_grad(set_to_none=True)
@@ -240,14 +246,14 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
             if viewspace_point_tensor_list[idx].grad is not None:
                 viewspace_point_tensor_grad = viewspace_point_tensor_grad + viewspace_point_tensor_list[idx].grad
             else:
-                print(f"Warning: Step {iteration} has no gradient for viewspace_point_tensor. This may indicate that all points are inactive or pruned. Skipping gradient accumulation for this frame.")
+                tqdm.write(f"Warning: Step {iteration} has no gradient for viewspace_point_tensor. This may indicate that all points are inactive or pruned. Skipping gradient accumulation for this frame.")
                 pass
         iter_end.record()
 
         with torch.no_grad():
             if stage == "fine" and iteration % 250 == 0:
                 op = gaussians.get_opacity
-                print(f"\n[ITER {iteration}] opacity stats: min={op.min().item():.4f} "
+                tqdm.write(f"\n[ITER {iteration}] opacity stats: min={op.min().item():.4f} "
                       f"median={op.median().item():.4f} mean={op.mean().item():.4f} max={op.max().item():.4f} "
                       f"frac>0.1={ (op > 0.1).float().mean().item():.3f} frac>0.5={ (op > 0.5).float().mean().item():.3f}")
             # Progress bar
@@ -266,7 +272,7 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
             timer.pause()
             training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, [pipe, background], stage)
             if (iteration in saving_iterations):
-                print("\n[ITER {}] Saving Gaussians".format(iteration))
+                tqdm.write("\n[ITER {}] Saving Gaussians".format(iteration))
                 scene.save(iteration, stage)
             if dataset.render_process:
                 if (iteration < 1000 and iteration % 10 == 1) \
@@ -282,17 +288,17 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
                 try:
                     gaussians.max_radii2D[visibility_filter] = torch.max(gaussians.max_radii2D[visibility_filter], radii[visibility_filter])
                 except RuntimeError:
-                    print(f"\n[ITER {iteration}] DIAGNOSTIC DUMP before re-raising:")
-                    print(f"  gaussians._xyz: shape={gaussians._xyz.shape}, "
+                    tqdm.write(f"\n[ITER {iteration}] DIAGNOSTIC DUMP before re-raising:")
+                    tqdm.write(f"  gaussians._xyz: shape={gaussians._xyz.shape}, "
                           f"isnan={torch.isnan(gaussians._xyz).any().item()}, isinf={torch.isinf(gaussians._xyz).any().item()}, "
                           f"min={gaussians._xyz.min().item():.4g}, max={gaussians._xyz.max().item():.4g}")
                     scaling = gaussians.get_scaling
-                    print(f"  gaussians.get_scaling: isnan={torch.isnan(scaling).any().item()}, isinf={torch.isinf(scaling).any().item()}, "
+                    tqdm.write(f"  gaussians.get_scaling: isnan={torch.isnan(scaling).any().item()}, isinf={torch.isinf(scaling).any().item()}, "
                           f"min={scaling.min().item():.4g}, max={scaling.max().item():.4g}")
-                    print(f"  radii: shape={radii.shape}, dtype={radii.dtype}, "
+                    tqdm.write(f"  radii: shape={radii.shape}, dtype={radii.dtype}, "
                           f"min={radii.min().item()}, max={radii.max().item()}")
-                    print(f"  visibility_filter: shape={visibility_filter.shape}, sum={visibility_filter.sum().item()}")
-                    print(f"  max_radii2D: shape={gaussians.max_radii2D.shape}")
+                    tqdm.write(f"  visibility_filter: shape={visibility_filter.shape}, sum={visibility_filter.sum().item()}")
+                    tqdm.write(f"  max_radii2D: shape={gaussians.max_radii2D.shape}")
                     raise
                 gaussians.add_densification_stats(viewspace_point_tensor_grad, visibility_filter)
 
@@ -308,14 +314,14 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
                     if gaussians._xyz.shape[0] < opt.max_gaussians:
                         gaussians.densify(densify_threshold, opacity_threshold, scene.cameras_extent, size_threshold, max_gaussians=opt.max_gaussians)
                     else:
-                        print(f"[ITER {iteration}] Point cap reached ({gaussians._xyz.shape[0]}), skipping densify")
+                        tqdm.write(f"[ITER {iteration}] Point cap reached ({gaussians._xyz.shape[0]}), skipping densify")
                     
                 if iteration > opt.pruning_from_iter and iteration % opt.pruning_interval == 0:
                     size_threshold = 40 if iteration > opt.opacity_reset_interval else None
                     gaussians.prune(densify_threshold, opacity_threshold, scene.cameras_extent, size_threshold)
                     
                 if iteration % opt.opacity_reset_interval == 0 or (dataset.white_background and iteration == opt.densify_from_iter):
-                    print("reset opacity")
+                    tqdm.write("reset opacity")
                     gaussians.reset_opacity()
                     
             # Optimizer step
@@ -324,7 +330,7 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
                 gaussians.optimizer.zero_grad(set_to_none = True)
 
             if (iteration in checkpoint_iterations):
-                print("\n[ITER {}] Saving Checkpoint".format(iteration))
+                tqdm.write("\n[ITER {}] Saving Checkpoint".format(iteration))
                 torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt" + str(iteration) + ".pth")
 
 def training(dataset, hyper, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from, expname, extra_mark):

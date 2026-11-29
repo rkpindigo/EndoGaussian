@@ -64,6 +64,29 @@ def l1_loss(network_output, gt, mask=None):
 def l2_loss(network_output, gt):
     return ((network_output - gt) ** 2).mean()
 
+def anisotropy_loss(scales, ratio_threshold=3.0):
+    """Penalizes "needle"-shaped Gaussians -- one axis MUCH longer than the other two -- which
+    render as thin streaking artifacts, especially from oblique viewing angles, independent of
+    depth/reconstruction quality entirely. `scales` is the REAL per-Gaussian world-space scale
+    actually used for rendering (post scaling_activation, post deformation -- i.e.
+    render_pkg["scales"] from gaussian_renderer.render(), not the raw static parameter, so this
+    also catches needles the deformation network creates transiently at specific times, not just
+    ones already present in the canonical/static shape).
+
+    Deliberately does NOT penalize flat, disc/pancake-shaped Gaussians (one SMALL axis, two
+    comparable LARGE axes) -- that's the normal, efficient, desired shape for a Gaussian fitting
+    a locally-flat surface patch, and indiscriminately penalizing all anisotropy would fight the
+    reconstruction itself. The distinguishing test: sort each Gaussian's 3 scale values ascending
+    (s1 <= s2 <= s3) and look at s3/s2 (largest vs. middle) rather than s3/s1 (largest vs.
+    smallest). A disc has s2 and s3 comparable (both large) regardless of how small s1 gets, so
+    s3/s2 stays near 1; a needle specifically has s2 small along with s1, so s3/s2 is large. Only
+    penalizes the excess beyond `ratio_threshold` (not any deviation from a 1:1 ratio), so mildly
+    oblong (but not needle-degenerate) Gaussians are left alone.
+    """
+    sorted_scales, _ = torch.sort(scales, dim=1)
+    ratio = sorted_scales[:, 2] / (sorted_scales[:, 1] + 1e-8)
+    return torch.clamp(ratio - ratio_threshold, min=0).mean()
+
 def gaussian(window_size, sigma):
     gauss = torch.Tensor([exp(-(x - window_size // 2) ** 2 / float(2 * sigma ** 2)) for x in range(window_size)])
     return gauss / gauss.sum()
