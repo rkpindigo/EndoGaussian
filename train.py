@@ -15,6 +15,7 @@ import torch
 from random import randint
 from utils.loss_utils import l1_loss, ssim, lpips_loss, TV_loss, anisotropy_loss
 from gaussian_renderer import render, network_gui
+from scene.gauss_newton_pcg import gauss_newton_step
 import sys
 from scene import Scene, GaussianModel
 from utils.general_utils import safe_state
@@ -107,6 +108,44 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
         else:
             idx = randint(0, len(viewpoint_stack)-1)
         viewpoint_cams = [viewpoint_stack[idx]]
+
+        # Periodic Gauss-Newton/PCG correction step (coarse stage only -- see
+        # scene/gauss_newton_pcg.py and assets/compressionAlgStatement.pdf). Replaces the
+        # normal render/loss/backward/Adam-step block entirely for this iteration; runs its
+        # own render() calls internally and mutates `gaussians` in place on acceptance.
+        if stage == "coarse" and opt.use_gn_pcg and iteration % opt.gn_interval == 0:
+            gn_viewpoint_cam = viewpoint_stack[coarse_ref_idx]
+            gn_gt_image = gn_viewpoint_cam.original_image.cuda().float()
+            gn_mask = gn_viewpoint_cam.mask.cuda()
+            gn_stats = gauss_newton_step(gaussians, gn_viewpoint_cam, gn_gt_image, gn_mask,
+                                          pipe, background, opt)
+            rr_hist = gn_stats['rel_res_history']
+            rr_str = ", ".join(f"{v:.3g}" for v in rr_hist[:5]) + (" ..." if len(rr_hist) > 5 else "")
+            tqdm.write(f"[ITER {iteration}] GN+PCG step: cg_iters={gn_stats['cg_iters']}, "
+                       f"rel_res={gn_stats['rel_res_final']}, alpha={gn_stats['accepted_alpha']}, "
+                       f"base_loss={gn_stats['base_loss']:.4f}, n_gaussians={gn_stats['n_gaussians']}, "
+                       f"time={gn_stats['wall_time']:.1f}s")
+            tqdm.write(f"    rel_res trace (first 5/{len(rr_hist)}): [{rr_str}]")
+            if gn_stats['cg_h']:
+                tqdm.write(f"    cg h: min={min(gn_stats['cg_h']):.3g} max={max(gn_stats['cg_h']):.3g}  "
+                           f"v_phys_norm: min={min(gn_stats['cg_v_norm']):.3g} max={max(gn_stats['cg_v_norm']):.3g}  "
+                           f"v_tilde_norm: min={min(gn_stats['cg_v_tilde_norm']):.3g} max={max(gn_stats['cg_v_tilde_norm']):.3g}  "
+                           f"JTJv_norm: min={min(gn_stats['cg_JTJv_norm']):.3g} max={max(gn_stats['cg_JTJv_norm']):.3g}")
+            if gn_stats['probe_h']:
+                tqdm.write(f"    probe h: min={min(gn_stats['probe_h']):.3g} max={max(gn_stats['probe_h']):.3g}  "
+                           f"probe JTJv_norm: min={min(gn_stats['probe_JTJv_norm']):.3g} max={max(gn_stats['probe_JTJv_norm']):.3g}")
+            tqdm.write(f"    group_scales: {gn_stats['group_scales']}")
+            if iteration % 10 == 0:
+                progress_bar.update(10)
+            if iteration == train_iter:
+                progress_bar.close()
+            if iteration in saving_iterations:
+                tqdm.write("\n[ITER {}] Saving Gaussians".format(iteration))
+                scene.save(iteration, stage)
+            if iteration in checkpoint_iterations:
+                tqdm.write("\n[ITER {}] Saving Checkpoint".format(iteration))
+                torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt" + str(iteration) + ".pth")
+            continue
 
         # Render
         if (iteration - 1) == debug_from:

@@ -148,7 +148,21 @@ class OptimizationParams(ParamGroup):
         self.opacity_threshold_coarse = 0.005
         self.opacity_threshold_fine_init = 0.005
         self.opacity_threshold_fine_after = 0.005
-        
+
+        # Matrix-free preconditioned Gauss-Newton/PCG optimizer (coarse stage only) --
+        # see scene/gauss_newton_pcg.py and assets/compressionAlgStatement.pdf. Disabled by
+        # default; every gn_interval-th coarse iteration runs one GN+PCG step instead of the
+        # normal Adam step when enabled.
+        self.use_gn_pcg = False
+        self.gn_interval = 100
+        self.gn_lambda = 1.0
+        self.gn_k_neighbors = 8
+        self.gn_sigma = None  # None -> use median neighbor distance per stiffness graph build
+        self.gn_max_cg_iter = 30
+        self.gn_cg_tol = 1e-3
+        self.gn_fd_mode = "central"  # "central" (2 renders/CG-iter, O(h^2)) or "forward" (1 render, O(h))
+        self.gn_diag_probes = 4  # Hutchinson probes for the Jacobi preconditioner's diag(J^T J) estimate
+
         super().__init__(parser, "Optimization Parameters")
 
 def get_combined_args(parser : ArgumentParser):
