@@ -122,7 +122,8 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
             rr_hist = gn_stats['rel_res_history']
             rr_str = ", ".join(f"{v:.3g}" for v in rr_hist[:5]) + (" ..." if len(rr_hist) > 5 else "")
             tqdm.write(f"[ITER {iteration}] GN+PCG step: cg_iters={gn_stats['cg_iters']}, "
-                       f"rel_res={gn_stats['rel_res_final']}, alpha={gn_stats['accepted_alpha']}, "
+                       f"rel_res_final={gn_stats['rel_res_final']}, rel_res_best={gn_stats['rel_res_best']:.4g}, "
+                       f"alpha={gn_stats['accepted_alpha']}, "
                        f"base_loss={gn_stats['base_loss']:.4f}, n_gaussians={gn_stats['n_gaussians']}, "
                        f"time={gn_stats['wall_time']:.1f}s")
             tqdm.write(f"    rel_res trace (first 5/{len(rr_hist)}): [{rr_str}]")
