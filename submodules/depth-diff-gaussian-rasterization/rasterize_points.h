@@ -66,3 +66,39 @@ torch::Tensor markVisible(
 		torch::Tensor& means3D,
 		torch::Tensor& viewmatrix,
 		torch::Tensor& projmatrix);
+
+// Forward-mode AD (Jacobian-vector product): given a tangent direction on the inputs, returns
+// the exact tangent of (out_color, out_depth), reusing the geom/binning/image buffers an
+// earlier RasterizeGaussiansCUDA forward call produced. See
+// /home/rpatro/.claude/plans/scalable-crafting-wreath.md.
+std::tuple<torch::Tensor, torch::Tensor>
+RasterizeGaussiansJVPCUDA(
+	const torch::Tensor& background,
+	const torch::Tensor& means3D,
+	const torch::Tensor& d_means3D,
+	const torch::Tensor& radii,
+	const torch::Tensor& colors,
+	const torch::Tensor& d_colors,
+	const torch::Tensor& d_opacities,
+	const torch::Tensor& scales,
+	const torch::Tensor& d_scales,
+	const torch::Tensor& rotations,
+	const torch::Tensor& d_rotations,
+	const float scale_modifier,
+	const torch::Tensor& cov3D_precomp,
+	const torch::Tensor& d_cov3D_precomp,
+	const torch::Tensor& viewmatrix,
+	const torch::Tensor& projmatrix,
+	const float tan_fovx,
+	const float tan_fovy,
+	const int image_height,
+	const int image_width,
+	const torch::Tensor& sh,
+	const torch::Tensor& d_sh,
+	const int degree,
+	const torch::Tensor& campos,
+	const torch::Tensor& geomBuffer,
+	const int R,
+	const torch::Tensor& binningBuffer,
+	const torch::Tensor& imageBuffer,
+	const bool debug);

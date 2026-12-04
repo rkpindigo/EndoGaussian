@@ -189,5 +189,10 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
             "viewspace_points": screenspace_points,
             "visibility_filter" : radii > 0,
             "radii": radii,
-            "scales": scales_final,}
+            "scales": scales_final,
+            # Exposes the GaussianRasterizer instance so a caller can get an exact Jv via its
+            # compute_jvp() (see scene/gauss_newton_pcg.py and
+            # /home/rpatro/.claude/plans/scalable-crafting-wreath.md). Every other call site
+            # ignores this key -- zero behavior change elsewhere.
+            "rasterizer": rasterizer,}
 

@@ -84,6 +84,46 @@ namespace CudaRasterizer
 			float* dL_dscale,
 			float* dL_drot,
 			bool debug);
+
+		// Forward-mode AD (Jacobian-vector product): given a tangent direction on the inputs,
+		// reuses the SAME geom/binning/image buffers the original forward() call produced (no
+		// re-culling/duplication/sorting -- those are structural and primal-only) to produce an
+		// exact tangent of out_color/out_depth. See
+		// /home/rpatro/.claude/plans/scalable-crafting-wreath.md.
+		static void jvp(
+			const int P, int D, int M, int R,
+			const float* background,
+			const int width, int height,
+			const float* means3D,
+			const float* d_means3D,
+			const float* shs,
+			const float* d_shs,
+			const float* colors_precomp,
+			const float* d_colors_precomp,
+			const float* d_opacities,
+			const float* scales,
+			const float* d_scales,
+			const float scale_modifier,
+			const float* rotations,
+			const float* d_rotations,
+			const float* cov3D_precomp,
+			const float* d_cov3D_precomp,
+			const float* viewmatrix,
+			const float* projmatrix,
+			const float* campos,
+			const float tan_fovx, float tan_fovy,
+			const int* radii,
+			char* geom_buffer,
+			char* binning_buffer,
+			char* image_buffer,
+			float2* scratch_means2D,
+			float* scratch_depths,
+			float* scratch_cov3Ds,
+			float* scratch_colors,
+			float4* scratch_conic_opacity,
+			float* d_out_color,
+			float* d_out_depth,
+			bool debug);
 	};
 };
 

@@ -203,11 +203,11 @@ torch::Tensor markVisible(
 		torch::Tensor& means3D,
 		torch::Tensor& viewmatrix,
 		torch::Tensor& projmatrix)
-{ 
+{
   const int P = means3D.size(0);
-  
+
   torch::Tensor present = torch::full({P}, false, means3D.options().dtype(at::kBool));
- 
+
   if(P != 0)
   {
 	CudaRasterizer::Rasterizer::markVisible(P,
@@ -216,6 +216,102 @@ torch::Tensor markVisible(
 		projmatrix.contiguous().data<float>(),
 		present.contiguous().data<bool>());
   }
-  
+
   return present;
+}
+
+std::tuple<torch::Tensor, torch::Tensor>
+RasterizeGaussiansJVPCUDA(
+	const torch::Tensor& background,
+	const torch::Tensor& means3D,
+	const torch::Tensor& d_means3D,
+	const torch::Tensor& radii,
+	const torch::Tensor& colors,
+	const torch::Tensor& d_colors,
+	const torch::Tensor& d_opacities,
+	const torch::Tensor& scales,
+	const torch::Tensor& d_scales,
+	const torch::Tensor& rotations,
+	const torch::Tensor& d_rotations,
+	const float scale_modifier,
+	const torch::Tensor& cov3D_precomp,
+	const torch::Tensor& d_cov3D_precomp,
+	const torch::Tensor& viewmatrix,
+	const torch::Tensor& projmatrix,
+	const float tan_fovx,
+	const float tan_fovy,
+	const int image_height,
+	const int image_width,
+	const torch::Tensor& sh,
+	const torch::Tensor& d_sh,
+	const int degree,
+	const torch::Tensor& campos,
+	const torch::Tensor& geomBuffer,
+	const int R,
+	const torch::Tensor& binningBuffer,
+	const torch::Tensor& imageBuffer,
+	const bool debug)
+{
+  const int P = means3D.size(0);
+  const int H = image_height;
+  const int W = image_width;
+
+  auto float_opts = means3D.options().dtype(torch::kFloat32);
+  torch::Tensor d_out_color = torch::zeros({NUM_CHANNELS, H, W}, float_opts);
+  torch::Tensor d_out_depth = torch::zeros({1, H, W}, float_opts);
+
+  int M = 0;
+  if (sh.size(0) != 0)
+  {
+    M = sh.size(1);
+  }
+
+  if (P != 0)
+  {
+    // Scratch buffers for the preprocess-stage tangents -- allocated through PyTorch's
+    // caching allocator (not a raw cudaMalloc/cudaFree pair) since they never need to persist
+    // past this one call.
+    torch::Tensor scratch_means2D = torch::zeros({P, 2}, float_opts);
+    torch::Tensor scratch_depths = torch::zeros({P}, float_opts);
+    torch::Tensor scratch_cov3Ds = torch::zeros({P, 6}, float_opts);
+    torch::Tensor scratch_colors = torch::zeros({P, NUM_CHANNELS}, float_opts);
+    torch::Tensor scratch_conic_opacity = torch::zeros({P, 4}, float_opts);
+
+    CudaRasterizer::Rasterizer::jvp(
+      P, degree, M, R,
+      background.contiguous().data<float>(),
+      W, H,
+      means3D.contiguous().data<float>(),
+      d_means3D.contiguous().data<float>(),
+      sh.contiguous().data_ptr<float>(),
+      d_sh.contiguous().data_ptr<float>(),
+      colors.contiguous().data<float>(),
+      d_colors.contiguous().data<float>(),
+      d_opacities.contiguous().data<float>(),
+      scales.contiguous().data_ptr<float>(),
+      d_scales.contiguous().data_ptr<float>(),
+      scale_modifier,
+      rotations.contiguous().data_ptr<float>(),
+      d_rotations.contiguous().data_ptr<float>(),
+      cov3D_precomp.contiguous().data<float>(),
+      d_cov3D_precomp.contiguous().data<float>(),
+      viewmatrix.contiguous().data<float>(),
+      projmatrix.contiguous().data<float>(),
+      campos.contiguous().data<float>(),
+      tan_fovx, tan_fovy,
+      radii.contiguous().data<int>(),
+      reinterpret_cast<char*>(geomBuffer.contiguous().data_ptr()),
+      reinterpret_cast<char*>(binningBuffer.contiguous().data_ptr()),
+      reinterpret_cast<char*>(imageBuffer.contiguous().data_ptr()),
+      (float2*)scratch_means2D.contiguous().data_ptr<float>(),
+      scratch_depths.contiguous().data<float>(),
+      scratch_cov3Ds.contiguous().data<float>(),
+      scratch_colors.contiguous().data<float>(),
+      (float4*)scratch_conic_opacity.contiguous().data_ptr<float>(),
+      d_out_color.contiguous().data<float>(),
+      d_out_depth.contiguous().data<float>(),
+      debug);
+  }
+
+  return std::make_tuple(d_out_color, d_out_depth);
 }

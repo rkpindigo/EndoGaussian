@@ -186,15 +186,15 @@ class GaussianRasterizer(nn.Module):
         return visible
 
     def forward(self, means3D, means2D, opacities, shs = None, colors_precomp = None, scales = None, rotations = None, cov3D_precomp = None):
-        
+
         raster_settings = self.raster_settings
 
         if (shs is None and colors_precomp is None) or (shs is not None and colors_precomp is not None):
             raise Exception('Please provide excatly one of either SHs or precomputed colors!')
-        
+
         if ((scales is None or rotations is None) and cov3D_precomp is None) or ((scales is not None or rotations is not None) and cov3D_precomp is not None):
             raise Exception('Please provide exactly one of either scale/rotation pair or precomputed 3D covariance!')
-        
+
         if shs is None:
             shs = torch.Tensor([])
         if colors_precomp is None:
@@ -208,15 +208,90 @@ class GaussianRasterizer(nn.Module):
             cov3D_precomp = torch.Tensor([])
 
         # Invoke C++/CUDA rasterization routine
-        return rasterize_gaussians(
+        color, radii, depth = rasterize_gaussians(
             means3D,
             means2D,
             shs,
             colors_precomp,
             opacities,
-            scales, 
+            scales,
             rotations,
             cov3D_precomp,
-            raster_settings, 
+            raster_settings,
         )
+
+        # Stash this call's primal inputs + the geom/binning/image buffers the CUDA forward
+        # pass produced, for a later compute_jvp() call on THIS instance (used by the GN+PCG
+        # optimizer -- see /home/rpatro/.claude/plans/scalable-crafting-wreath.md). `color`'s
+        # grad_fn IS the _RasterizeGaussians context object (no setup_context staticmethod is
+        # used, so ctx and grad_fn are the same object) -- reading its already-saved tensors
+        # here avoids touching _RasterizeGaussians.forward/.backward at all. Only set when
+        # autograd actually attached a grad_fn (i.e. some input required grad); compute_jvp()
+        # is never useful otherwise since there'd be nothing to reuse a graph for.
+        grad_fn = color.grad_fn
+        if grad_fn is not None:
+            saved = grad_fn.saved_tensors
+            self._last_render_state = dict(
+                means3D=means3D, scales=scales, rotations=rotations,
+                cov3D_precomp=cov3D_precomp, sh=shs, colors_precomp=colors_precomp,
+                radii=radii, num_rendered=grad_fn.num_rendered,
+                geomBuffer=saved[7], binningBuffer=saved[8], imgBuffer=saved[9],
+            )
+
+        return color, radii, depth
+
+    def compute_jvp(self, d_means3D, d_opacities, d_scales=None, d_rotations=None, d_shs=None, d_colors_precomp=None, d_cov3D_precomp=None):
+        """Forward-mode AD: given a tangent direction on the inputs of the MOST RECENT
+        forward() call on this instance, returns the exact tangent (d_color, d_depth) by
+        reusing that call's geom/binning/image buffers (no re-culling/duplication/sorting).
+        Unset tangents default to zero, mirroring forward()'s own None -> torch.Tensor([])
+        defaulting for an unused (precomputed-vs-scale/rotation, SH-vs-precomputed-color) path.
+        """
+        if not hasattr(self, "_last_render_state"):
+            raise RuntimeError("compute_jvp() called before a grad-tracked forward() on this GaussianRasterizer instance")
+        state = self._last_render_state
+        raster_settings = self.raster_settings
+
+        def _zeros_like_or_empty(t):
+            return torch.zeros_like(t) if t.numel() > 0 else torch.Tensor([])
+
+        d_scales_t = d_scales if d_scales is not None else _zeros_like_or_empty(state["scales"])
+        d_rotations_t = d_rotations if d_rotations is not None else _zeros_like_or_empty(state["rotations"])
+        d_cov3D_precomp_t = d_cov3D_precomp if d_cov3D_precomp is not None else _zeros_like_or_empty(state["cov3D_precomp"])
+        d_shs_t = d_shs if d_shs is not None else _zeros_like_or_empty(state["sh"])
+        d_colors_precomp_t = d_colors_precomp if d_colors_precomp is not None else _zeros_like_or_empty(state["colors_precomp"])
+
+        with torch.no_grad():
+            d_color, d_depth = _C.rasterize_gaussians_jvp(
+                raster_settings.bg,
+                state["means3D"],
+                d_means3D,
+                state["radii"],
+                state["colors_precomp"],
+                d_colors_precomp_t,
+                d_opacities,
+                state["scales"],
+                d_scales_t,
+                state["rotations"],
+                d_rotations_t,
+                raster_settings.scale_modifier,
+                state["cov3D_precomp"],
+                d_cov3D_precomp_t,
+                raster_settings.viewmatrix,
+                raster_settings.projmatrix,
+                raster_settings.tanfovx,
+                raster_settings.tanfovy,
+                raster_settings.image_height,
+                raster_settings.image_width,
+                state["sh"],
+                d_shs_t,
+                raster_settings.sh_degree,
+                raster_settings.campos,
+                state["geomBuffer"],
+                state["num_rendered"],
+                state["binningBuffer"],
+                state["imgBuffer"],
+                raster_settings.debug,
+            )
+        return d_color, d_depth
 

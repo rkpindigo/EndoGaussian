@@ -156,6 +156,16 @@ class OptimizationParams(ParamGroup):
         self.use_gn_pcg = False
         self.gn_interval = 100
         self.gn_lambda = 1.0
+        # Classic Levenberg-Marquardt step damping (J^T J + gn_lambda_ridge*I) delta = J^T r,
+        # applied in the preconditioner's nondimensionalized ("tilde") space uniformly across
+        # ALL 6 parameter groups -- NOT the same thing as gn_lambda*K above, which is a spatial
+        # smoothness PRIOR that only ever touches the xyz block (K_apply_flat zeroes every other
+        # group). scaling/rotation/opacity/color have no damping at all without this: confirmed
+        # via real diagnostics that an exact (gn_fd_mode="jvp") solve on a single-view fit
+        # produces near-singular J^T J directions there and, with zero damping, an exact but
+        # enormous (hundreds-of-units, raw-space) step that saturates every clamp in
+        # _CLAMP_BOUNDS simultaneously and degenerately overloads the rasterizer's tile binning.
+        self.gn_lambda_ridge = 1.0
         self.gn_k_neighbors = 8
         self.gn_sigma = None  # None -> use median neighbor distance per stiffness graph build
         self.gn_max_cg_iter = 30

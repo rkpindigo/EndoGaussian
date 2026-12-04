@@ -439,3 +439,104 @@ void CudaRasterizer::Rasterizer::backward(
 		(glm::vec3*)dL_dscale,
 		(glm::vec4*)dL_drot), debug)
 }
+
+// Forward-mode AD (Jacobian-vector product): reuses the SAME geom/binning/image buffers the
+// original forward() call produced -- see rasterizer.h::jvp and
+// /home/rpatro/.claude/plans/scalable-crafting-wreath.md for why no re-culling/duplication/
+// sorting is needed (those are structural and depend only on the primal point, not the
+// tangent direction).
+void CudaRasterizer::Rasterizer::jvp(
+	const int P, int D, int M, int R,
+	const float* background,
+	const int width, int height,
+	const float* means3D,
+	const float* d_means3D,
+	const float* shs,
+	const float* d_shs,
+	const float* colors_precomp,
+	const float* d_colors_precomp,
+	const float* d_opacities,
+	const float* scales,
+	const float* d_scales,
+	const float scale_modifier,
+	const float* rotations,
+	const float* d_rotations,
+	const float* cov3D_precomp,
+	const float* d_cov3D_precomp,
+	const float* viewmatrix,
+	const float* projmatrix,
+	const float* campos,
+	const float tan_fovx, float tan_fovy,
+	const int* radii,
+	char* geom_buffer,
+	char* binning_buffer,
+	char* image_buffer,
+	float2* scratch_means2D,
+	float* scratch_depths,
+	float* scratch_cov3Ds,
+	float* scratch_colors,
+	float4* scratch_conic_opacity,
+	float* d_out_color,
+	float* d_out_depth,
+	bool debug)
+{
+	GeometryState geomState = GeometryState::fromChunk(geom_buffer, P);
+	BinningState binningState = BinningState::fromChunk(binning_buffer, R);
+	ImageState imgState = ImageState::fromChunk(image_buffer, width * height);
+
+	if (radii == nullptr)
+	{
+		radii = geomState.internal_radii;
+	}
+
+	const float focal_y = height / (2.0f * tan_fovy);
+	const float focal_x = width / (2.0f * tan_fovx);
+
+	const dim3 tile_grid((width + BLOCK_X - 1) / BLOCK_X, (height + BLOCK_Y - 1) / BLOCK_Y, 1);
+	const dim3 block(BLOCK_X, BLOCK_Y, 1);
+
+	CHECK_CUDA(FORWARD::preprocessJVP(
+		P, D, M,
+		means3D, d_means3D,
+		(glm::vec3*)scales, (glm::vec3*)d_scales,
+		scale_modifier,
+		(glm::vec4*)rotations, (glm::vec4*)d_rotations,
+		nullptr, d_opacities,
+		shs, d_shs,
+		geomState.clamped,
+		cov3D_precomp, d_cov3D_precomp,
+		viewmatrix, projmatrix,
+		(glm::vec3*)campos,
+		width, height,
+		focal_x, focal_y,
+		tan_fovx, tan_fovy,
+		radii,
+		geomState.cov3D,
+		colors_precomp,
+		scratch_means2D,
+		scratch_depths,
+		scratch_cov3Ds,
+		scratch_colors,
+		scratch_conic_opacity
+	), debug)
+
+	const float* feature_ptr = (colors_precomp != nullptr) ? colors_precomp : geomState.rgb;
+	const float* d_feature_ptr = (d_colors_precomp != nullptr) ? d_colors_precomp : scratch_colors;
+
+	CHECK_CUDA(FORWARD::renderJVP(
+		tile_grid, block,
+		imgState.ranges,
+		binningState.point_list,
+		width, height,
+		geomState.means2D,
+		scratch_means2D,
+		feature_ptr,
+		d_feature_ptr,
+		geomState.depths,
+		scratch_depths,
+		geomState.conic_opacity,
+		scratch_conic_opacity,
+		background,
+		d_out_color,
+		d_out_depth), debug)
+}
