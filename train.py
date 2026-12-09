@@ -118,7 +118,7 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
             gn_gt_image = gn_viewpoint_cam.original_image.cuda().float()
             gn_mask = gn_viewpoint_cam.mask.cuda()
             gn_stats = gauss_newton_step(gaussians, gn_viewpoint_cam, gn_gt_image, gn_mask,
-                                          pipe, background, opt)
+                                          pipe, background, opt, iteration)
             rr_hist = gn_stats['rel_res_history']
             rr_str = ", ".join(f"{v:.3g}" for v in rr_hist[:5]) + (" ..." if len(rr_hist) > 5 else "")
             tqdm.write(f"[ITER {iteration}] GN+PCG step: cg_iters={gn_stats['cg_iters']}, "

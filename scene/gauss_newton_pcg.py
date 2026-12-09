@@ -272,12 +272,18 @@ def pcg_solve(apply_A, b, M_inv, max_iter=30, tol=1e-3):
     return best_x, history, best_rel_res
 
 
-def gauss_newton_step(gaussians, viewpoint_cam, gt_image, mask, pipe, background, opt):
+def gauss_newton_step(gaussians, viewpoint_cam, gt_image, mask, pipe, background, opt, iteration=0):
     """One full GN+PCG correction step on the 6 explicit per-Gaussian parameters, using
     `viewpoint_cam`/`gt_image`/`mask` as the single reference view (coarse stage's fixed
     reference frame). Mutates `gaussians` in place on acceptance; returns a diagnostics dict.
+
+    `iteration` is only used to throttle the per-call DIAG print statements (every 1000
+    training iterations) -- with gn_interval now as low as 20, printing on every GN+PCG call
+    would otherwise flood the log; the underlying torch.cuda.synchronize() calls that pin down
+    WHERE a CUDA error surfaces are left unconditional, only the print()s are gated.
     """
     t0 = _time.time()
+    verbose = (iteration % 1000 == 0)
     explicit_params = _get_tensors(gaussians)
     _, shapes = _flatten([p.detach() for p in explicit_params])
     slices = _group_slices(shapes)
@@ -369,8 +375,9 @@ def gauss_newton_step(gaussians, viewpoint_cam, gt_image, mask, pipe, background
                                                 d_scales=d_scaling, d_rotations=d_rotation,
                                                 d_shs=d_shs)
             torch.cuda.synchronize()
-            print(f"  DIAG apply_JTJ call #{len(diag_trace)}: Jv_raw isnan={torch.isnan(Jv_raw).any().item()} "
-                  f"isinf={torch.isinf(Jv_raw).any().item()} norm={Jv_raw.norm().item():.4g}")
+            if verbose:
+                print(f"  DIAG apply_JTJ call #{len(diag_trace)}: Jv_raw isnan={torch.isnan(Jv_raw).any().item()} "
+                      f"isinf={torch.isinf(Jv_raw).any().item()} norm={Jv_raw.norm().item():.4g}")
             Jv_img = Jv_raw * mask_c
             h = torch.zeros((), device=v_flat.device)
         else:
@@ -435,8 +442,9 @@ def gauss_newton_step(gaussians, viewpoint_cam, gt_image, mask, pipe, background
                                                     max_iter=opt.gn_max_cg_iter, tol=opt.gn_cg_tol)
     delta = scale_flat * delta_tilde
     torch.cuda.synchronize()
-    print(f"  DIAG delta: isnan={torch.isnan(delta).any().item()} isinf={torch.isinf(delta).any().item()} "
-          f"norm={delta.norm().item():.4g}")
+    if verbose:
+        print(f"  DIAG delta: isnan={torch.isnan(delta).any().item()} isinf={torch.isinf(delta).any().item()} "
+              f"norm={delta.norm().item():.4g}")
 
     # Backtracking line search on step size only (not on gn_lambda, which keeps its
     # "stiffness" meaning separate from step-size damping): accept the first alpha that
@@ -445,31 +453,35 @@ def gauss_newton_step(gaussians, viewpoint_cam, gt_image, mask, pipe, background
     with torch.no_grad():
         base_loss = r.abs().mean().item()
     delta_tensors = _unflatten(delta, shapes)
-    for (name, _), d in zip(GROUP_SPECS, delta_tensors):
-        if d.numel() > 0:
-            print(f"  DIAG delta_tensors[{name}]: norm={d.norm().item():.4g} "
-                  f"min={d.min().item():.4g} max={d.max().item():.4g}")
+    if verbose:
+        for (name, _), d in zip(GROUP_SPECS, delta_tensors):
+            if d.numel() > 0:
+                print(f"  DIAG delta_tensors[{name}]: norm={d.norm().item():.4g} "
+                      f"min={d.min().item():.4g} max={d.max().item():.4g}")
     accepted_alpha = 0.0
     accepted_tensors = None
     for alpha in (1.0, 0.5, 0.25, 0.125):
         trial_tensors = _clamp_candidate(
             [p + alpha * d for p, d in zip(detached_params, delta_tensors)])
         torch.cuda.synchronize()
-        for (name, _), t in zip(GROUP_SPECS, trial_tensors):
-            if t.numel() == 0:
-                continue
-            print(f"  DIAG trial_tensors[alpha={alpha}][{name}]: "
-                  f"isnan={torch.isnan(t).any().item()} isinf={torch.isinf(t).any().item()} "
-                  f"min={t.min().item():.4g} max={t.max().item():.4g}")
-            if name == "xyz":
-                print(f"    z-range: min={t[:, 2].min().item():.4g} max={t[:, 2].max().item():.4g}")
+        if verbose:
+            for (name, _), t in zip(GROUP_SPECS, trial_tensors):
+                if t.numel() == 0:
+                    continue
+                print(f"  DIAG trial_tensors[alpha={alpha}][{name}]: "
+                      f"isnan={torch.isnan(t).any().item()} isinf={torch.isinf(t).any().item()} "
+                      f"min={t.min().item():.4g} max={t.max().item():.4g}")
+                if name == "xyz":
+                    print(f"    z-range: min={t[:, 2].min().item():.4g} max={t[:, 2].max().item():.4g}")
         trial_render = _render_only(gaussians, trial_tensors, viewpoint_cam, pipe, background)
         torch.cuda.synchronize()
-        print(f"  DIAG trial_render[alpha={alpha}]: isnan={torch.isnan(trial_render).any().item()} "
-              f"isinf={torch.isinf(trial_render).any().item()}")
+        if verbose:
+            print(f"  DIAG trial_render[alpha={alpha}]: isnan={torch.isnan(trial_render).any().item()} "
+                  f"isinf={torch.isinf(trial_render).any().item()}")
         with torch.no_grad():
             trial_loss = ((trial_render - gt_image) * mask_c).abs().mean().item()
-        print(f"  DIAG line-search[alpha={alpha}]: base_loss={base_loss:.6f} trial_loss={trial_loss:.6f}")
+        if verbose:
+            print(f"  DIAG line-search[alpha={alpha}]: base_loss={base_loss:.6f} trial_loss={trial_loss:.6f}")
         if trial_loss < base_loss:
             accepted_alpha = alpha
             accepted_tensors = trial_tensors
@@ -480,9 +492,10 @@ def gauss_newton_step(gaussians, viewpoint_cam, gt_image, mask, pipe, background
             optimizable = gaussians.replace_tensor_to_optimizer(new_t, name)
             setattr(gaussians, attr, optimizable[name])
             torch.cuda.synchronize()
-            live = getattr(gaussians, attr)
-            print(f"  DIAG post-apply[{name}]: isnan={torch.isnan(live).any().item()} "
-                  f"isinf={torch.isinf(live).any().item()}")
+            if verbose:
+                live = getattr(gaussians, attr)
+                print(f"  DIAG post-apply[{name}]: isnan={torch.isnan(live).any().item()} "
+                      f"isinf={torch.isinf(live).any().item()}")
 
     # diag_trace[:gn_diag_probes] are the Hutchinson preconditioner probes, the rest are the
     # actual PCG iterations' Av calls -- kept separate so a blowup can be localized to one or
