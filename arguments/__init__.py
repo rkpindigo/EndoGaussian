@@ -173,6 +173,16 @@ class OptimizationParams(ParamGroup):
         self.gn_fd_mode = "central"  # "central" (2 renders/CG-iter, O(h^2)) or "forward" (1 render, O(h))
         self.gn_diag_probes = 4  # Hutchinson probes for the Jacobi preconditioner's diag(J^T J) estimate
 
+        # Permanent-occluder ("hole") suppression -- see utils/loss_utils.py's
+        # compute_permanent_occluder_mask and the two-background-render trick in train.py.
+        # Targets pixels excluded from EVERY (or >=hole_mask_threshold fraction of) training
+        # frame's mask -- e.g. a stent rigidly attached to the scope, as opposed to a moving tool
+        # whose mask footprint shifts frame to frame and therefore already gets correct
+        # supervision from whichever frames DO see that region. Disabled by default; only
+        # meaningful on scenes with a genuinely static occluder.
+        self.lambda_hole = 0.0
+        self.hole_mask_threshold = 1.0
+
         super().__init__(parser, "Optimization Parameters")
 
 def get_combined_args(parser : ArgumentParser):

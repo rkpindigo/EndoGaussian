@@ -13,7 +13,7 @@ import random
 import os
 import torch
 from random import randint
-from utils.loss_utils import l1_loss, ssim, lpips_loss, TV_loss, anisotropy_loss
+from utils.loss_utils import l1_loss, ssim, lpips_loss, TV_loss, anisotropy_loss, compute_permanent_occluder_mask
 from gaussian_renderer import render, network_gui
 from scene.gauss_newton_pcg import gauss_newton_step
 import sys
@@ -68,6 +68,19 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
     
     if not viewpoint_stack:
         viewpoint_stack = scene.getTrainCameras()
+
+    # Computed once (cached on `scene` so the later fine-stage call reuses it) from every
+    # training frame's mask -- see utils/loss_utils.py::compute_permanent_occluder_mask. Cheap:
+    # one reduction over masks already resident in memory, irrelevant next to a single render.
+    if not hasattr(scene, "permanent_occluder_mask"):
+        scene.permanent_occluder_mask = compute_permanent_occluder_mask(
+            viewpoint_stack, threshold=opt.hole_mask_threshold).cuda()
+        n_hole_px = scene.permanent_occluder_mask.sum().item()
+        total_px = scene.permanent_occluder_mask.numel()
+        tqdm.write(f"permanent_occluder_mask: {n_hole_px}/{total_px} pixels "
+                   f"({100.0 * n_hole_px / total_px:.2f}%) flagged as permanently occluded "
+                   f"(threshold={opt.hole_mask_threshold}) -- lambda_hole="
+                   f"{'ACTIVE' if opt.lambda_hole != 0 and n_hole_px > 0 else 'no-op'}")
 
     # The coarse stage only ever trains on ONE fixed camera (see `if stage == 'coarse'` below) --
     # Camera.uid is the true dataset/video frame number (see scene/endo_loader.py::format_infos,
@@ -162,6 +175,8 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
         visibility_filter_list = []
         viewspace_point_tensor_list = []
         scales_list = []
+        hole_covered_list = []
+        hole_active = opt.lambda_hole != 0 and scene.permanent_occluder_mask.any()
 
         for viewpoint_cam in viewpoint_cams:
             render_pkg = render(viewpoint_cam, gaussians, pipe, background, stage=stage)
@@ -180,7 +195,22 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
             visibility_filter_list.append(visibility_filter.unsqueeze(0))
             viewspace_point_tensor_list.append(viewspace_point_tensor)
             scales_list.append(render_pkg["scales"])
-            
+
+            if hole_active:
+                # Two-background trick: re-render the SAME scene/view with the complementary
+                # background color. rendered_color = C + T*bg_color, where C (the Gaussians'
+                # composited contribution) does NOT depend on bg_color -- so it cancels in the
+                # subtraction below, leaving exactly T*(bg - bg_flip). T (final transmittance)
+                # falls out algebraically with zero new CUDA code; 1-T is how covered/opaque the
+                # model currently renders each pixel, which is what we want to push to 0 inside
+                # the permanent-occluder region.
+                bg_flip = 1.0 - background
+                image_flip = render(viewpoint_cam, gaussians, pipe, bg_flip, stage=stage)["render"]
+                bg_delta = (background - bg_flip).view(-1, 1, 1)
+                T = ((image - image_flip) / bg_delta).mean(dim=0, keepdim=True)
+                covered = (1.0 - T).clamp(0.0, 1.0)
+                hole_covered_list.append(covered.unsqueeze(0))
+
         radii = torch.cat(radii_list,0).max(dim=0).values
         visibility_filter = torch.cat(visibility_filter_list).any(dim=0)
         rendered_images = torch.cat(images,0)
@@ -223,8 +253,8 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
         depth_smooth_loss = depth_grad_x.mean() + depth_grad_y.mean()
 
         
-        depth_tvloss = TV_loss(_d_norm)
-        img_tvloss = TV_loss(rendered_images)
+        depth_tvloss = TV_loss(_d_norm, masks)
+        img_tvloss = TV_loss(rendered_images, masks)
         tv_loss = 0.03 * (img_tvloss + depth_tvloss)
 
         if (torch.isnan(tv_loss) or torch.isinf(tv_loss)) and not globals().get("_tv_nan_dumped"):
@@ -252,11 +282,16 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
             tv_loss = gaussians.compute_regulation(2e-2, 2e-2, 2e-2)
             loss += tv_loss
         if opt.lambda_dssim != 0:
-            ssim_loss = ssim(rendered_images,gt_images)
+            ssim_loss = ssim(rendered_images,gt_images,mask=masks)
             loss += opt.lambda_dssim * (1.0-ssim_loss)
         if opt.lambda_lpips !=0:
             lpipsloss = lpips_loss(rendered_images,gt_images,lpips_model,masks)
             loss += opt.lambda_lpips * lpipsloss
+        if hole_active and hole_covered_list:
+            hole_covered = torch.cat(hole_covered_list, 0)
+            hole_mask = scene.permanent_occluder_mask.unsqueeze(0).expand_as(hole_covered)
+            hole_loss = hole_covered[hole_mask].mean()
+            loss += opt.lambda_hole * hole_loss
         if opt.lambda_anisotropic != 0:
             aniso_loss = anisotropy_loss(torch.cat(scales_list, dim=0),
                                          ratio_threshold=opt.anisotropic_ratio_threshold)

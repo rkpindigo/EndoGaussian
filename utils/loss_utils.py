@@ -15,11 +15,44 @@ from torch.autograd import Variable
 from math import exp
 
 
-def TV_loss(x):
+def TV_loss(x, mask=None):
+    """mask (optional): same (B,1,H,W) convention as l1_loss (1=included, 0=excluded). Without
+    it, TV penalizes the gradient between every neighboring pixel pair, including pairs that
+    straddle a mask boundary -- that actively pulls the rendered content on the excluded side
+    toward smoothly blending with the real content on the included side (e.g. hallucinating
+    tissue continuity under a masked-out tool/stent), fighting the whole point of the mask.
+    Requiring BOTH pixels of a pair to be valid drops any term that touches an excluded pixel at
+    all, so no gradient ever crosses the boundary.
+    """
     B, C, H, W = x.shape
-    tv_h = torch.abs(x[:,:,1:,:] - x[:,:,:-1,:]).sum()
-    tv_w = torch.abs(x[:,:,:,1:] - x[:,:,:,:-1]).sum()
-    return (tv_h + tv_w) / (B * C * H * W)
+    diff_h = torch.abs(x[:, :, 1:, :] - x[:, :, :-1, :])
+    diff_w = torch.abs(x[:, :, :, 1:] - x[:, :, :, :-1])
+    if mask is None:
+        return (diff_h.sum() + diff_w.sum()) / (B * C * H * W)
+    valid_h = (mask[:, :, 1:, :] * mask[:, :, :-1, :]).expand_as(diff_h) != 0
+    valid_w = (mask[:, :, :, 1:] * mask[:, :, :, :-1]).expand_as(diff_w) != 0
+    n_valid = valid_h.sum() + valid_w.sum()
+    if n_valid == 0:
+        return diff_h.sum() * 0.0
+    return (diff_h[valid_h].sum() + diff_w[valid_w].sum()) / n_valid
+
+
+def compute_permanent_occluder_mask(cameras, threshold=1.0):
+    """Pixels excluded (mask==0) in at least `threshold` fraction of `cameras`' per-frame masks.
+
+    A moving tool's mask footprint shifts frame to frame, so whichever frames DO see a given
+    patch of tissue under it already supervise it correctly via the ordinary masked losses --
+    nothing extra is needed there. An occluder rigidly attached to the scope (e.g. a plastic
+    stent) instead excludes the SAME screen pixels in essentially every frame, so that region
+    carries zero real photometric information anywhere in the whole sequence. This needs every
+    camera's mask, not just one: a single frame can't tell "permanently occluded" apart from "a
+    tool happens to be here right now" -- both look identical in isolation. threshold=1.0 is a
+    strict AND across every frame; lower it slightly (e.g. 0.95) to tolerate a few noisy mask
+    frames without losing pixels that are genuinely always occluded.
+    """
+    stacked = torch.stack([cam.mask.bool() for cam in cameras], dim=0)
+    excluded_frac = (~stacked).float().mean(dim=0)
+    return excluded_frac >= threshold
 
 
 def lpips_loss(img1, img2, lpips_model, mask=None):
@@ -97,7 +130,14 @@ def create_window(window_size, channel):
     window = Variable(_2D_window.expand(channel, 1, window_size, window_size).contiguous())
     return window
 
-def ssim(img1, img2, window_size=11, size_average=True):
+def ssim(img1, img2, window_size=11, size_average=True, mask=None):
+    """mask (optional): same (B,1,H,W) convention as l1_loss (1=included, 0=excluded), averaged
+    over only mask-valid locations in the final per-pixel SSIM map -- mirrors lpips_loss's
+    masking. Note this only gates the final average: the windowed mean/variance/covariance
+    themselves still pool in some excluded-pixel values near a mask boundary (an 11x11 window
+    straddling the edge isn't itself masked), so this reduces but doesn't fully eliminate
+    boundary leakage -- pair with a masked TV_loss to stop the rest.
+    """
     channel = img1.size(-3)
     window = create_window(window_size, channel)
 
@@ -105,9 +145,9 @@ def ssim(img1, img2, window_size=11, size_average=True):
         window = window.cuda(img1.get_device())
     window = window.type_as(img1)
 
-    return _ssim(img1, img2, window, window_size, channel, size_average)
+    return _ssim(img1, img2, window, window_size, channel, size_average, mask)
 
-def _ssim(img1, img2, window, window_size, channel, size_average=True):
+def _ssim(img1, img2, window, window_size, channel, size_average=True, mask=None):
     mu1 = F.conv2d(img1, window, padding=window_size // 2, groups=channel)
     mu2 = F.conv2d(img2, window, padding=window_size // 2, groups=channel)
 
@@ -123,6 +163,12 @@ def _ssim(img1, img2, window, window_size, channel, size_average=True):
     C2 = 0.03 ** 2
 
     ssim_map = ((2 * mu1_mu2 + C1) * (2 * sigma12 + C2)) / ((mu1_sq + mu2_sq + C1) * (sigma1_sq + sigma2_sq + C2))
+
+    if mask is not None:
+        valid = mask.expand_as(ssim_map) != 0
+        if valid.any():
+            return ssim_map[valid].mean()
+        return ssim_map.sum() * 0.0
 
     if size_average:
         return ssim_map.mean()
