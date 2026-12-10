@@ -129,6 +129,26 @@ class OptimizationParams(ParamGroup):
         self.lambda_lpips = 0
         self.lambda_anisotropic = 0
         self.anisotropic_ratio_threshold = 3.0
+
+        # Depth-discontinuity-aware TV loss -- see utils/loss_utils.py's
+        # compute_depth_edge_mask and its use in train.py. The scene-wide image/depth TV terms
+        # (img_tvloss/depth_tvloss below) otherwise penalize ANY sharp gradient in the rendered
+        # depth map, including genuine occlusion boundaries (one surface in front of another,
+        # disconnected in 3D) -- with every camera pose in a scene like this literally static,
+        # there is no second viewpoint anywhere in the sequence to push back against TV smoothing
+        # a real 3D step into a false soft ramp, which bakes in a permanent stretched/"flying"
+        # bridge of Gaussians connecting the two surfaces. A single frame's raw depth gradient
+        # can't tell a real edge apart from one frame's stereo-matching noise (e.g. a specular
+        # highlight producing a sharp but WRONG jump on what's actually one continuous surface)
+        # -- which TV smoothing over is the only thing currently correcting, since there's no
+        # parallax here to cross-check depth either. So an edge only counts as "real" (and gets
+        # excluded from the TV penalty) if it shows up at the same screen-space location across
+        # at least tv_edge_consistency_threshold of all training frames. Disabled by default --
+        # only meaningful on scenes with a genuine static-pose depth discontinuity.
+        self.tv_edge_aware = False
+        self.tv_edge_grad_threshold = 0.02  # relative to each frame's own (depth / depth.max())
+        self.tv_edge_consistency_threshold = 0.6
+
         self.weight_constraint_init= 1
         self.weight_constraint_after = 0.2
         self.weight_decay_iteration = 5000

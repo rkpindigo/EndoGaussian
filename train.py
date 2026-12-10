@@ -13,7 +13,7 @@ import random
 import os
 import torch
 from random import randint
-from utils.loss_utils import l1_loss, ssim, lpips_loss, TV_loss, anisotropy_loss
+from utils.loss_utils import l1_loss, ssim, lpips_loss, TV_loss, anisotropy_loss, compute_depth_edge_mask
 from gaussian_renderer import render, network_gui
 from scene.gauss_newton_pcg import gauss_newton_step
 import sys
@@ -77,6 +77,27 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
     # matching viewpoint_stack position once, up front -- viewpoint_stack itself is never
     # reshuffled or popped after this point, so a fixed index stays valid for the whole run.
     coarse_ref_idx = next(i for i, cam in enumerate(viewpoint_stack) if cam.uid == opt.coarse_reference_frame)
+
+    # Depth-discontinuity-aware TV masking -- see utils/loss_utils.py's compute_depth_edge_mask.
+    # Computed once up front (pure CPU reduction over every training frame's GT depth/mask, no
+    # rendering involved) and reused for every iteration/camera, same pattern as the permanent-
+    # occluder mask: the whole point is a mask that's consistent ACROSS frames, so one scene-wide
+    # mask is the natural output, not something recomputed per camera.
+    depth_edge_mask = None
+    if opt.tv_edge_aware:
+        edge_horiz, edge_vert = compute_depth_edge_mask(
+            viewpoint_stack,
+            grad_threshold=opt.tv_edge_grad_threshold,
+            consistency_threshold=opt.tv_edge_consistency_threshold,
+        )
+        depth_edge_mask = (edge_horiz.cuda(), edge_vert.cuda())
+        n_edge = edge_horiz.sum().item() + edge_vert.sum().item()
+        n_pairs = edge_horiz.numel() + edge_vert.numel()
+        tqdm.write(f"depth_edge_mask: {n_edge}/{n_pairs} pixel-pairs ({100.0*n_edge/n_pairs:.2f}%) "
+                   f"flagged as confirmed real depth edges (grad_threshold={opt.tv_edge_grad_threshold}, "
+                   f"consistency_threshold={opt.tv_edge_consistency_threshold}) -- tv_edge_aware=ACTIVE")
+    else:
+        tqdm.write("depth_edge_mask: tv_edge_aware=no-op (disabled)")
 
     tqdm.write(f"opacity_threshold_coarse: {opt.opacity_threshold_coarse}")
     tqdm.write(f"opacity_threshold_fine_init: {opt.opacity_threshold_fine_init}")
@@ -223,8 +244,8 @@ def scene_reconstruction(dataset, opt, hyper, pipe, testing_iterations, saving_i
         depth_smooth_loss = depth_grad_x.mean() + depth_grad_y.mean()
 
         
-        depth_tvloss = TV_loss(_d_norm)
-        img_tvloss = TV_loss(rendered_images)
+        depth_tvloss = TV_loss(_d_norm, edge_mask=depth_edge_mask)
+        img_tvloss = TV_loss(rendered_images, edge_mask=depth_edge_mask)
         tv_loss = 0.03 * (img_tvloss + depth_tvloss)
 
         if (torch.isnan(tv_loss) or torch.isinf(tv_loss)) and not globals().get("_tv_nan_dumped"):
